@@ -1,0 +1,146 @@
+name: PR security and runtime validation
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: isolated-runtime-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  isolated-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Validate disposable database, seed safety, Compose config and app
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg_name="marketsphere-test-pg-$GITHUB_RUN_ID"
+          redis_name="marketsphere-test-redis-$GITHUB_RUN_ID"
+          server_pid=
+          cleanup() {
+            if [[ -n "$server_pid" ]]; then kill "$server_pid" 2>/dev/null || true; fi
+            docker rm -f "$pg_name" "$redis_name" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/market-seed.log" "$RUNNER_TEMP/market-hash" "$RUNNER_TEMP/market-server.log"
+          }
+          trap cleanup EXIT
+
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export SEED_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          export NEXTAUTH_SECRET="$(openssl rand -hex 32)"
+          export NEXTAUTH_URL=http://127.0.0.1:3000
+          export DOCKER_IMAGE= DOCKER_REGISTRY= DOCKER_USER= DOCKER_PASSWORD=
+          for value in "$POSTGRES_PASSWORD" "$SEED_ADMIN_PASSWORD" "$NEXTAUTH_SECRET"; do
+            echo "::add-mask::$value"
+          done
+
+          docker run -d --name "$pg_name" -e POSTGRES_USER=marketsphere -e POSTGRES_DB=marketsphere -e POSTGRES_PASSWORD -p 127.0.0.1::5432 postgres:16-alpine >/dev/null
+          docker run -d --name "$redis_name" -p 127.0.0.1::6379 redis:8-alpine >/dev/null
+          for i in {1..60}; do
+            if docker exec "$pg_name" pg_isready -h 127.0.0.1 -U marketsphere -d marketsphere >/dev/null 2>&1 && docker exec "$redis_name" redis-cli ping | grep -q PONG; then break; fi
+            sleep 2
+          done
+          docker exec "$pg_name" pg_isready -h 127.0.0.1 -U marketsphere -d marketsphere
+          docker exec "$redis_name" redis-cli ping | grep -q PONG
+          pg_port="$(docker port "$pg_name" 5432/tcp | cut -d: -f2)"
+          redis_port="$(docker port "$redis_name" 6379/tcp | cut -d: -f2)"
+          export DATABASE_URL="postgresql://marketsphere:$POSTGRES_PASSWORD@127.0.0.1:$pg_port/marketsphere?schema=public"
+          export DATABASE_URL_DOCKER="postgresql://marketsphere:$POSTGRES_PASSWORD@postgres:5432/marketsphere?schema=public"
+          export REDIS_URL="redis://127.0.0.1:$redis_port"
+          echo "::add-mask::$DATABASE_URL"
+          echo "::add-mask::$DATABASE_URL_DOCKER"
+
+          docker compose config --quiet
+          if env -u DATABASE_URL_DOCKER docker compose config --quiet >/dev/null 2>&1; then
+            echo "FAIL: Compose accepted missing DATABASE_URL_DOCKER"; exit 1
+          fi
+          if env -u POSTGRES_PASSWORD docker compose config --quiet >/dev/null 2>&1; then
+            echo "FAIL: Compose accepted missing POSTGRES_PASSWORD"; exit 1
+          fi
+          echo "PASS: Compose requires local database credentials"
+
+          npm ci
+          npx prisma migrate deploy
+
+          seed_log="$RUNNER_TEMP/market-seed.log"
+          if env -u SEED_ADMIN_PASSWORD npx prisma db seed > "$seed_log" 2>&1; then
+            echo "FAIL: Seed accepted missing admin password"; exit 1
+          fi
+          grep -Fq 'Set SEED_ADMIN_PASSWORD to a strong password' "$seed_log"
+          echo "PASS: Missing seed password rejected"
+
+          if ! npx prisma db seed > "$seed_log" 2>&1; then
+            echo "FAIL: Initial seed"; tail -n 30 "$seed_log"; exit 1
+          fi
+          if grep -Fq -- "$SEED_ADMIN_PASSWORD" "$seed_log"; then
+            echo "FAIL: Seed logs its password"; exit 1
+          fi
+
+          node <<'NODE'
+          const {Client} = require('pg');
+          const bcrypt = require('bcrypt');
+          const fs = require('node:fs');
+          (async () => {
+            const db = new Client({connectionString: process.env.DATABASE_URL});
+            await db.connect();
+            try {
+              const result = await db.query('SELECT "passwordHash", role FROM "User" WHERE email=$1', ['admin@marketsphere.local']);
+              if (result.rowCount !== 1 || result.rows[0].role !== 'ADMIN' ||
+                !await bcrypt.compare(process.env.SEED_ADMIN_PASSWORD, result.rows[0].passwordHash)) {
+                throw new Error('New admin password did not match');
+              }
+              fs.writeFileSync(process.env.RUNNER_TEMP + '/market-hash', result.rows[0].passwordHash, {mode: 0o600});
+              console.log('PASS: New admin has supplied password; no plaintext logged');
+            } finally { await db.end(); }
+          })().catch(() => { console.error('FAIL: New admin verification'); process.exitCode = 1; });
+          NODE
+
+          export ORIGINAL_SEED_PASSWORD="$SEED_ADMIN_PASSWORD"
+          export SEED_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$SEED_ADMIN_PASSWORD"
+          if ! npx prisma db seed > "$seed_log" 2>&1; then
+            echo "FAIL: Reseed"; tail -n 30 "$seed_log"; exit 1
+          fi
+          if grep -Fq -- "$SEED_ADMIN_PASSWORD" "$seed_log" || grep -Fq -- "$ORIGINAL_SEED_PASSWORD" "$seed_log"; then
+            echo "FAIL: Reseed logs a password"; exit 1
+          fi
+          node <<'NODE'
+          const {Client} = require('pg');
+          const bcrypt = require('bcrypt');
+          const fs = require('node:fs');
+          (async () => {
+            const db = new Client({connectionString: process.env.DATABASE_URL});
+            await db.connect();
+            try {
+              const result = await db.query('SELECT "passwordHash", role FROM "User" WHERE email=$1', ['admin@marketsphere.local']);
+              const hash = result.rows[0]?.passwordHash;
+              if (result.rowCount !== 1 || hash !== fs.readFileSync(process.env.RUNNER_TEMP + '/market-hash', 'utf8') ||
+                !await bcrypt.compare(process.env.ORIGINAL_SEED_PASSWORD, hash) ||
+                await bcrypt.compare(process.env.SEED_ADMIN_PASSWORD, hash)) {
+                throw new Error('Reseed changed existing admin credentials');
+              }
+              console.log('PASS: Reseed preserves existing admin password');
+            } finally { await db.end(); }
+          })().catch(() => { console.error('FAIL: Reseed verification'); process.exitCode = 1; });
+          NODE
+
+          npm run build
+          echo "PASS: Next.js production build with isolated test database"
+          HOSTNAME=127.0.0.1 PORT=3000 npm start > "$RUNNER_TEMP/market-server.log" 2>&1 &
+          server_pid=$!
+          for i in {1..45}; do
+            if curl --fail --silent --max-time 3 http://127.0.0.1:3000/api/health > /dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/api/health
+          echo
+          echo "PASS: Isolated app health HTTP 200"
