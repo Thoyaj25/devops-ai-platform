@@ -1,13 +1,16 @@
-name: Security PR isolated runtime
+name: PR security and runtime validation
 on:
-  push:
-    branches: [security/local-credentials-hardening]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: isolated-runtime-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   isolated-runtime:
-    if: github.ref == 'refs/heads/security/local-credentials-hardening'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
