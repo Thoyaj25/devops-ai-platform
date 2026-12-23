@@ -562,6 +562,8 @@ Worker
 Nginx
 ```
 
+First create and configure `.env` as described in [Environment Configuration](#environment-configuration). Do not use a production database for a local demo.
+
 Validate the Compose configuration:
 
 ```bash
@@ -979,26 +981,17 @@ Create the local environment file:
 cp .env.example .env
 ```
 
-Configure the required variables for the local environment.
+Fill in the required blank values in `.env` before running the application or Docker Compose. The sample intentionally contains no credentials.
 
-Typical configuration areas include:
+- Generate a unique local PostgreSQL password, a separate seed admin password, and a separate NextAuth secret (for each, use `openssl rand -hex 24`). Store them privately.
+- Set `POSTGRES_PASSWORD` to the PostgreSQL password for a new local Docker database.
+- Set `DATABASE_URL` for host-side development and Prisma commands using `postgresql://marketsphere:<URL-encoded-password>@localhost:5432/marketsphere?schema=public`. Set `DATABASE_URL_DOCKER` for the app and worker containers using the same password and database, but hostname `postgres` instead of `localhost`. Replace the placeholder; percent-encode special characters in URL passwords.
+- Set `SEED_ADMIN_PASSWORD` to the separate admin password (at least 16 characters, at most 72 UTF-8 bytes). Run `npx prisma db seed` only against the intended local demo database after applying its migrations. The seed creates `admin@marketsphere.local` for a new admin; reseeding preserves an existing admin's password.
+- Set `NEXTAUTH_SECRET` to the separate random secret and `NEXTAUTH_URL` / `REDIS_URL` for your environment. Registry credentials are optional for local development and must not be committed.
 
-```text
-DATABASE_URL
-NEXTAUTH_SECRET
-NEXTAUTH_URL
-ADMIN_USER
-ADMIN_PASS
-NEXT_PUBLIC_*
-```
+For an existing PostgreSQL volume, changing `POSTGRES_PASSWORD` in the environment does not rotate the existing database role password. Use its current credential when configuring an existing local stack; plan any real credential rotation separately, including dependent services. Do not delete volumes to apply this change.
 
-The exact required variables should be taken from:
-
-```text
-.env.example
-```
-
-Never commit real credentials or secrets.
+Never commit real credentials or secrets. If a previously committed password was used in any real or shared environment, treat it as exposed and rotate it there through your normal credential-management process. Removing a value from the current files does not remove it from Git history.
 
 ---
 

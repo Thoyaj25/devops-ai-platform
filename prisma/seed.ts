@@ -22,9 +22,18 @@ const prisma = new PrismaClient({
 });
 
 async function main() {
-  console.log("🌱 Seeding database...");
+  const seedPassword = process.env.SEED_ADMIN_PASSWORD;
+  if (
+    !seedPassword ||
+    seedPassword.trim().length < 16 ||
+    Buffer.byteLength(seedPassword, "utf8") > 72
+  ) {
+    console.error("Set SEED_ADMIN_PASSWORD to a strong password (at least 16 characters, at most 72 UTF-8 bytes).");
+    throw new Error("Invalid seed configuration.");
+  }
 
-  const passwordHash = await bcrypt.hash("admin123", 10);
+  console.log("🌱 Seeding database...");
+  const passwordHash = await bcrypt.hash(seedPassword, 10);
 
   // --------------------------------------------------
   // Admin User
@@ -36,7 +45,7 @@ async function main() {
     },
     update: {
       name: "Administrator",
-      passwordHash,
+      // Preserve the existing password on reseed.
       role: UserRole.ADMIN,
     },
     create: {
@@ -158,14 +167,12 @@ async function main() {
   console.log("✅ Database seeded successfully");
   console.log("====================================");
   console.log("Admin Email    : admin@marketsphere.local");
-  console.log("Admin Password : admin123");
   console.log("====================================");
 }
 
 main()
-  .catch((error) => {
-    console.error("❌ Seed failed");
-    console.error(error);
+  .catch(() => {
+    console.error("❌ Seed failed. Verify the seed configuration and database connection.");
     process.exit(1);
   })
   .finally(async () => {
